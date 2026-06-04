@@ -92,7 +92,7 @@ class CorrectionConfig(BaseModel):
     base_url: str = "http://localhost:1234/v1"
     model: str = "flowscribe-0.5b"
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
-    max_tokens: int = Field(default=512, ge=1, le=4096)
+    max_tokens: int = Field(default=4096, ge=1, le=8192)
     style: CorrectionStyle = CorrectionStyle.AUTO
     timeout: int = Field(default=30, ge=1, le=300)
 

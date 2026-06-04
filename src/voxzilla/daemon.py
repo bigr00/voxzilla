@@ -14,8 +14,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import subprocess
 import threading
 import time
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -363,6 +366,56 @@ class VoxzillaDaemon:
     # Pipeline execution
     # ------------------------------------------------------------------
 
+    def _ensure_transcripts_dir(self) -> Path:
+        """Ensure the transcripts directory exists and return its path."""
+        transcripts_dir = Path.home() / ".voxzilla" / "transcripts"
+        transcripts_dir.mkdir(parents=True, exist_ok=True)
+        return transcripts_dir
+
+    def _save_transcript(self, text: str, raw_text: str, metadata: dict[str, Any] | None = None) -> Path:
+        """Save a transcript to a timestamped file.
+
+        Returns the path to the saved file.
+        """
+        transcripts_dir = self._ensure_transcripts_dir()
+        timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        filepath = transcripts_dir / f"dictation_{timestamp}.txt"
+
+        lines = [
+            f"Voxzilla Dictation",
+            f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            f"{'=' * 50}",
+            f"",
+            f"{text}",
+            f"",
+            f"{'=' * 50}",
+            f"Raw transcript:",
+            f"{raw_text}",
+        ]
+        if metadata:
+            lines.append(f"")
+            for k, v in metadata.items():
+                lines.append(f"{k}: {v}")
+
+        filepath.write_text("\n".join(lines), encoding="utf-8")
+        return filepath
+
+    def _copy_to_clipboard(self, text: str) -> bool:
+        """Copy text to the macOS clipboard via pbcopy.
+
+        Returns True if successful.
+        """
+        try:
+            proc = subprocess.run(
+                ["pbcopy"],
+                input=text,
+                text=True,
+                timeout=3,
+            )
+            return proc.returncode == 0
+        except Exception:
+            return False
+
     async def _process_recording(self, audio: np.ndarray) -> None:
         """Run the full pipeline on recorded audio.
 
@@ -393,14 +446,33 @@ class VoxzillaDaemon:
 
             result = await self._pipeline.run_dictation(audio, context=context)
 
-            # Notify
+            # Handle result
             if result.success and result.final_text:
+                # Save to file
+                transcript_path = self._save_transcript(
+                    text=result.final_text,
+                    raw_text=result.raw_transcript,
+                    metadata={
+                        "engine": result.asr_result.engine_name if result.asr_result else "unknown",
+                        "language": result.asr_result.language if result.asr_result else "unknown",
+                        "model": self.config.asr.model,
+                        "latency_ms": f"{result.total_latency_ms:.0f}",
+                    },
+                )
                 logger.info(
                     "✅ Dictation complete (%.0fms): '%s...'",
                     result.total_latency_ms,
                     result.final_text[:80],
                 )
-                self._notify_status("complete", result=result)
+
+                # Copy to clipboard
+                clipboard_ok = self._copy_to_clipboard(result.final_text)
+
+                # Notify UI (pass transcript path and clipboard status)
+                self._notify_status("complete", result=result, extra={
+                    "transcript_path": str(transcript_path),
+                    "clipboard": clipboard_ok,
+                })
             elif result.error:
                 logger.error("❌ Dictation failed: %s", result.error)
                 self._notify_status("error", error=result.error)
@@ -430,13 +502,16 @@ class VoxzillaDaemon:
         state: str,
         result: PipelineResult | None = None,
         error: str | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> None:
         """Notify all status callbacks of a state change."""
-        data = {"state": state}
+        data: dict[str, Any] = {"state": state}
         if result:
             data["result"] = result
         if error:
             data["error"] = error
+        if extra:
+            data.update(extra)
 
         for callback in self._status_callbacks:
             try:

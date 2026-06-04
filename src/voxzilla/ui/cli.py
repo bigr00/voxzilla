@@ -157,6 +157,53 @@ def start(ctx: click.Context, no_correction: bool = False, verbose: bool = False
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
 
+    # --- Status callback: display results to the user ---
+    def _on_status(data: dict) -> None:
+        state = data.get("state", "")
+        result = data.get("result")
+
+        if state == "recording":
+            console.print("\n[bold red]🎤 Recording...[/] speak now!")
+
+        elif state == "complete" and result:
+            transcript_path = data.get("transcript_path", "unknown")
+            clipboard_ok = data.get("clipboard", False)
+
+            # Build a rich panel with the final text
+            panel = Panel(
+                result.final_text,
+                title="🦖 Dictation Result",
+                border_style="bright_green",
+                padding=(1, 2),
+            )
+            console.print("\n")
+            console.print(panel)
+
+            # Show metadata
+            info = []
+            info.append(f"📝 [dim]Saved to:[/] [underline]{transcript_path}[/]")
+            if clipboard_ok:
+                info.append(f"📋 [dim]Copied to clipboard[/]")
+            else:
+                info.append(f"📋 [yellow]Clipboard copy failed[/]")
+            if result.asr_result:
+                info.append(f"🌐 [dim]Language:[/] {result.asr_result.language}")
+            info.append(f"⏱  [dim]Latency:[/] {result.total_latency_ms:.0f}ms")
+
+            console.print("  " + "  │  ".join(info))
+
+            # If raw and corrected differ, show raw
+            if result.raw_transcript != result.final_text:
+                console.print(f"\n  [dim]Raw: \"{result.raw_transcript}\"[/]")
+
+            console.print("")  # blank line for spacing
+
+        elif state == "error":
+            error_msg = data.get("error", "Unknown error")
+            console.print(f"\n[bold red]❌ Error:[/] {error_msg}\n")
+
+    daemon.add_status_callback(_on_status)
+
     try:
         daemon.start()
         console.print("[green]✓[/] Voxzilla is running. Hold [bold]{}[/] to dictate.\n".format(

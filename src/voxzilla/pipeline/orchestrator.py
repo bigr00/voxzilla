@@ -306,16 +306,10 @@ class PipelineOrchestrator:
                 final_text = raw_text
 
         if not final_text:
-            logger.debug("Empty final text — nothing to inject.")
-            return PipelineResult(
-                success=True,
-                raw_transcript=raw_text,
-                final_text="",
-                state=PipelineState.IDLE,
-                asr_result=asr_result,
-                correction_result=correction_result,
-                total_latency_ms=(time.perf_counter() - t_start) * 1000,
+            logger.warning(
+                "Correction returned empty text — falling back to raw transcript."
             )
+            final_text = raw_text
 
         # --- Stage 3: Injection ---
         self._state = PipelineState.INJECTING

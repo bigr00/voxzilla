@@ -148,8 +148,28 @@ class LMStudioEngine(CorrectionEngine):
             logger.error("LM Studio correction request failed: %s", exc)
             raise
 
-        corrected_text = response.choices[0].message.content or ""
+        choice = response.choices[0]
+        corrected_text = choice.message.content or ""
         corrected_text = corrected_text.strip()
+
+        # Detect reasoning models that consumed all tokens on thinking
+        reasoning_content = getattr(choice.message, "reasoning_content", None)
+        finish_reason = choice.finish_reason
+        usage = getattr(response, "usage", None)
+
+        if not corrected_text and reasoning_content and finish_reason == "length":
+            logger.error(
+                "Correction returned EMPTY content because the reasoning model "
+                "consumed all %d tokens on internal thinking (%d reasoning tokens). "
+                "Increase max_tokens in your config (e.g. 2048 or 4096) to give "
+                "the model room for both reasoning and output.",
+                self.max_tokens,
+                getattr(usage, "completion_tokens", 0) if usage else 0,
+            )
+            raise RuntimeError(
+                f"Reasoning model exhausted max_tokens ({self.max_tokens}) on "
+                f"thinking. Increase correction.max_tokens to at least 2048."
+            )
 
         # Sometimes the model wraps in quotes — strip them
         if corrected_text.startswith('"') and corrected_text.endswith('"'):
@@ -172,7 +192,7 @@ class LMStudioEngine(CorrectionEngine):
             latency_ms=latency_ms,
             metadata={
                 "engine": "lm-studio",
-                "finish_reason": response.choices[0].finish_reason,
+                "finish_reason": finish_reason,
             },
         )
 
