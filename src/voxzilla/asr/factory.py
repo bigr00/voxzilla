@@ -43,6 +43,8 @@ def create_asr_engine(config: ASRConfig) -> ASREngine:
             model_name=config.model,
             language=config.language,
             beam_size=config.beam_size,
+            compute_type=getattr(config, "compute_type", "int8"),
+            cpu_threads=getattr(config, "cpu_threads", 0),
         )
 
     else:

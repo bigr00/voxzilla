@@ -20,7 +20,7 @@ from rich.table import Table
 from rich.text import Text
 
 from voxzilla import __version__
-from voxzilla.config import ASREngine, CorrectionEngine, VoxzillaConfig
+from voxzilla.config import ASREngine, CorrectionEngine, CorrectionStyle, HotkeyMode, VoxzillaConfig
 
 console = Console()
 logger = logging.getLogger(__name__)
@@ -106,14 +106,23 @@ def main(ctx: click.Context, config_path: str | None = None) -> None:
 @main.command()
 @click.option("--no-correction", is_flag=True, help="Skip text correction (raw transcription only).")
 @click.option("--verbose", "-v", is_flag=True, help="Enable debug logging.")
+@click.option("--cpu", "force_cpu", is_flag=True,
+              help="Force CPU-only MLX inference (default on M5 Macs).")
+@click.option("--gpu", "force_gpu", is_flag=True,
+              help="Force Metal GPU even on M5 (may crash — Apple driver bug).")
 @click.pass_context
-def start(ctx: click.Context, no_correction: bool = False, verbose: bool = False) -> None:
+def start(ctx: click.Context, no_correction: bool = False, verbose: bool = False,
+          force_cpu: bool = False, force_gpu: bool = False) -> None:
     """Start the Voxzilla dictation daemon.
 
     Listens for the configured hotkey and processes dictation through
     the ASR → Correction → Injection pipeline.
 
     Press Ctrl+C to stop.
+
+    \b
+    Apple M5 note: Metal GPU is automatically disabled on M5 Macs due to
+    known Apple driver bugs.  Use --gpu to force GPU mode at your own risk.
     """
     console.print(BANNER)
     console.print("[bold]Starting Voxzilla daemon...[/]\n")
@@ -122,6 +131,15 @@ def start(ctx: click.Context, no_correction: bool = False, verbose: bool = False
 
     if verbose:
         config.logging.level = "DEBUG"  # type: ignore[assignment]
+
+    if force_cpu:
+        import os
+        os.environ["VOXZILLA_MLX_CPU_ONLY"] = "1"
+        console.print("[dim]CPU-only mode enabled (Metal GPU bypassed).[/]\n")
+    elif force_gpu:
+        import os
+        os.environ["VOXZILLA_MLX_FORCE_GPU"] = "1"
+        console.print("[yellow]⚠ GPU mode forced — may crash on M5 hardware.[/]\n")
 
     setup_logging(config)
 
@@ -281,10 +299,12 @@ def setup(ctx: click.Context) -> None:
         )
 
     if config.correction.engine.value != "none":
-        config.correction.style = click.prompt(  # type: ignore[assignment]
-            "Correction style",
-            type=click.Choice(["auto", "professional", "casual", "verbatim"]),
-            default="auto",
+        config.correction.style = CorrectionStyle(
+            click.prompt(
+                "Correction style",
+                type=click.Choice(["auto", "professional", "casual", "verbatim"]),
+                default="auto",
+            )
         )
 
     # --- Hotkey ---
@@ -294,15 +314,73 @@ def setup(ctx: click.Context) -> None:
         type=click.Choice(["ctrl", "cmd", "alt", "shift", "fn"]),
         default="ctrl",
     )
-    config.hotkey.mode = click.prompt(  # type: ignore[assignment]
-        "Dictation mode",
-        type=click.Choice(["push_to_talk", "toggle"]),
-        default="push_to_talk",
+    config.hotkey.mode = HotkeyMode(
+        click.prompt(
+            "Dictation mode",
+            type=click.Choice(["push_to_talk", "toggle"]),
+            default="push_to_talk",
+        )
     )
 
     # --- Save ---
     config_path = config.save_user_config()
     console.print(f"\n[green]✓[/] Configuration saved to: {config_path}")
+
+    # --- Pre-download ASR model ---
+    if config.asr.engine == ASREngine.MLX_WHISPER:
+        from huggingface_hub import snapshot_download, try_to_load_from_cache
+
+        hf_repo = f"mlx-community/whisper-{config.asr.model}"
+        # Check for the actual model weights, not just the tiny config.json
+        is_cached = try_to_load_from_cache(repo_id=hf_repo, filename="weights.safetensors")
+        if not is_cached:
+            console.print(
+                f"\n[bold]📥 Downloading ASR model: {config.asr.model}[/]"
+            )
+            model_size = "~1.6 GB" if "large" in config.asr.model else "varies"
+            console.print(
+                f"   This is a one-time download ({model_size}). The model will be cached for future use."
+            )
+            try:
+                snapshot_download(repo_id=hf_repo, resume_download=True)
+                console.print("[green]✓[/] ASR model cached successfully.")
+            except Exception as exc:
+                console.print(
+                    f"[yellow]⚠[/] Could not pre-download model: {exc}"
+                )
+                console.print(
+                    "   The model will be downloaded automatically on first use."
+                )
+        else:
+            console.print(
+                f"\n[green]✓[/] ASR model '{config.asr.model}' already cached."
+            )
+
+        # Smoke test: verify the model can be loaded on this hardware
+        console.print("\n[bold]🔍 Verifying model works on your hardware...[/]")
+        try:
+            import mlx.core as mx
+            from mlx_whisper.load_models import load_model as _load_whisper_model
+
+            fp16 = config.asr.fp16
+            dtype = mx.float16 if fp16 else mx.float32
+            console.print("   Loading model into memory (this may take a moment)...")
+            _load_whisper_model(hf_repo, dtype=dtype)
+            console.print("[green]✓[/] Model verified — your hardware is ready for dictation!")
+        except Exception as exc:
+            console.print(f"[yellow]⚠[/] Model verification failed: {exc}")
+            console.print(
+                "\n[yellow]   If you see a 'metal::malloc' or buffer allocation error,[/]"
+            )
+            console.print(
+                "   [yellow]your M5 chip may need CPU-only mode. Run:[/]"
+            )
+            console.print(
+                "     [bold]voxzilla start --cpu[/]"
+            )
+            console.print(
+                "   [dim]Or set VOXZILLA_MLX_CPU_ONLY=1 in your environment.[/]"
+            )
 
     # --- Model recommendations ---
     if config.correction.engine.value == "lm_studio":

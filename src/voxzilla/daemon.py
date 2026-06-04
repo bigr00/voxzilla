@@ -325,7 +325,11 @@ class VoxzillaDaemon:
 
         # Run pipeline
         if self._audio_buffer:
-            self._run_async(self._process_recording(np.concatenate(self._audio_buffer)))
+            audio = np.concatenate(self._audio_buffer)
+            # sounddevice returns (samples, channels) — squeeze to 1D
+            if audio.ndim > 1:
+                audio = audio.squeeze()
+            self._run_async(self._process_recording(audio))
         else:
             logger.debug("No audio recorded — skipping.")
             self._notify_status("idle")

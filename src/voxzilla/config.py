@@ -72,11 +72,17 @@ class LogLevel(str, Enum):
 class ASRConfig(BaseModel):
     """ASR engine configuration."""
 
-    engine: ASREngine = ASREngine.MLX_WHISPER
-    model: str = "large-v3-turbo"
+    engine: ASREngine = ASREngine.FASTER_WHISPER
+    model: str = "medium"
     language: str = "auto"
     beam_size: int = Field(default=5, ge=1, le=10)
+
+    # mlx-whisper options
     fp16: bool = True
+
+    # faster-whisper options
+    compute_type: str = "int8"
+    cpu_threads: int = 0
 
 
 class CorrectionConfig(BaseModel):
@@ -226,7 +232,7 @@ class VoxzillaConfig(BaseSettings):
         user_path = self._default_user_path()
         user_path.parent.mkdir(parents=True, exist_ok=True)
         yaml_str = yaml.dump(
-            self.model_dump(),
+            self.model_dump(mode="json"),
             default_flow_style=False,
             sort_keys=False,
             indent=2,

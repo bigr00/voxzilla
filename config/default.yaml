@@ -9,8 +9,12 @@
 # ASR (Automatic Speech Recognition) Engine
 # ---------------------------------------------------------------------------
 asr:
-  # Backend: mlx_whisper | faster_whisper | whisper_cpp
-  engine: mlx_whisper
+  # Backend: faster_whisper | mlx_whisper | whisper_cpp
+  #
+  # faster_whisper — CPU-optimized (CTranslate2).  Works on ALL Macs.
+  # mlx_whisper — GPU-accelerated (Apple MLX).  Fastest on M1–M4,
+  #   but may crash on M5 due to an Apple Metal driver bug.
+  engine: faster_whisper
 
   # Whisper model size.
   # Options: tiny, tiny.en, base, base.en, small, small.en, medium, medium.en,
@@ -23,8 +27,11 @@ asr:
   # Beam size for decoding (higher = more accurate but slower, 5 is a good default)
   beam_size: 5
 
-  # Whether to use fp16 precision (recommended for Apple Silicon)
-  fp16: true
+  # faster-whisper compute type: int8 (recommended), int8_float16, float16, auto
+  compute_type: int8
+
+  # faster-whisper CPU threads (0 = auto)
+  cpu_threads: 0
 
 # ---------------------------------------------------------------------------
 # Text Correction Engine (post-ASR cleanup via LLM)

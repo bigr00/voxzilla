@@ -125,8 +125,11 @@ class FasterWhisperEngine(ASREngine):
         if not self._loaded:
             self.load()
 
-        # Ensure float32
+        # Ensure float32 and 1D (sounddevice returns 2D (samples, channels),
+        # which causes CTranslate2 to OOM-kill the process on long audio)
         audio = np.asarray(audio, dtype=np.float32)
+        if audio.ndim > 1:
+            audio = audio.squeeze()
 
         # Build options
         language = None if self.language == "auto" else self.language
