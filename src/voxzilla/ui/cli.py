@@ -20,7 +20,7 @@ from rich.table import Table
 from rich.text import Text
 
 from voxzilla import __version__
-from voxzilla.config import VoxzillaConfig
+from voxzilla.config import ASREngine, CorrectionEngine, VoxzillaConfig
 
 console = Console()
 logger = logging.getLogger(__name__)
@@ -245,7 +245,7 @@ def setup(ctx: click.Context) -> None:
 
     choice = click.prompt("Choice", type=int, default=1)
     if choice == 2:
-        config.asr.engine = "faster_whisper"  # type: ignore[assignment]
+        config.asr.engine = ASREngine.FASTER_WHISPER
 
     config.asr.model = click.prompt(
         "Whisper model size",
@@ -262,15 +262,15 @@ def setup(ctx: click.Context) -> None:
 
     choice = click.prompt("Choice", type=int, default=1)
     if choice == 2:
-        config.correction.engine = "ollama"  # type: ignore[assignment]
+        config.correction.engine = CorrectionEngine.OLLAMA
         config.correction.base_url = "http://localhost:11434/v1"
         config.correction.model = click.prompt(
             "Ollama model", default="qwen2.5:7b"
         )
     elif choice == 3:
-        config.correction.engine = "none"  # type: ignore[assignment]
+        config.correction.engine = CorrectionEngine.NONE
     else:
-        config.correction.engine = "lm_studio"  # type: ignore[assignment]
+        config.correction.engine = CorrectionEngine.LM_STUDIO
         console.print("\n[bold]Recommended Correction Models:[/]")
         console.print("  • FlowScribe 0.5B — Fastest (~0.5s), specialized for dictation")
         console.print("  • Qwen2.5-7B-Instruct — Best quality (~2.6s), great instruction following")
