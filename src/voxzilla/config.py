@@ -94,7 +94,7 @@ class CorrectionConfig(BaseModel):
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     max_tokens: int = Field(default=4096, ge=1, le=8192)
     style: CorrectionStyle = CorrectionStyle.AUTO
-    timeout: int = Field(default=30, ge=1, le=300)
+    timeout: int = Field(default=120, ge=1, le=600)
 
 
 class HotkeyConfig(BaseModel):

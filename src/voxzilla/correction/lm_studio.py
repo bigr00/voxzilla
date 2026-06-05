@@ -8,6 +8,7 @@ so all data stays on-device.
 from __future__ import annotations
 
 import logging
+import re
 import time
 from typing import Any
 
@@ -22,6 +23,83 @@ from voxzilla.correction.prompts import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+# =============================================================================
+# Reasoning model helpers
+# =============================================================================
+
+
+def _extract_from_reasoning(reasoning_text: str) -> str | None:
+    """Try to extract the actual answer from a reasoning model's thinking output.
+
+    Reasoning models (qwen3.5, deepseek-r1, etc.) put their chain-of-thought
+    in reasoning_content and the final answer in content. When content is
+    empty (all tokens burned on thinking), we try to find the answer buried
+    in the reasoning text.
+
+    Strategies tried in order:
+    1. Look for explicit answer markers at the end
+    2. Take the last non-empty paragraph
+    3. Look for text after the last code block or separator
+
+    Returns the extracted text, or None if nothing found.
+    """
+    if not reasoning_text or not reasoning_text.strip():
+        return None
+
+    text = reasoning_text.strip()
+
+    # Strategy 1: Common reasoning model answer markers
+    answer_patterns = [
+        r'(?:^|\n)\s*(?:Final\s+)?Answer\s*:\s*\n?(.+?)(?:\n\n|\Z)',
+        r'(?:^|\n)\s*Cleaned\s+text\s*:\s*\n?(.+?)(?:\n\n|\Z)',
+        r'(?:^|\n)\s*Output\s*:\s*\n?(.+?)(?:\n\n|\Z)',
+        r'(?:^|\n)\s*Corrected\s*:\s*\n?(.+?)(?:\n\n|\Z)',
+        r'\n\s*---+\s*\n(.+?)(?:\n\n|\Z)',  # Separator line
+        r"(?:^|\n)\s*Here(?:'s| is) the cleaned (?:up )?text\s*:?\s*\n?(.+?)(?:\n\n|\Z)",
+    ]
+
+    for pattern in answer_patterns:
+        matches = re.findall(pattern, text, re.IGNORECASE | re.DOTALL)
+        if matches:
+            # Take the last match (most likely to be the final answer)
+            candidate = matches[-1].strip()
+            # Clean up: remove markdown quotes, extra whitespace
+            candidate = re.sub(r'^["\']|["\']$', '', candidate)
+            if len(candidate) > 5:  # Must be substantial
+                logger.info(
+                    "Extracted answer from reasoning_content using pattern: %s",
+                    pattern[:50],
+                )
+                return candidate
+
+    # Strategy 2: Try to find the last substantial paragraph that looks like
+    # cleaned text (not meta-commentary about the task)
+    paragraphs = [p.strip() for p in text.split('\n\n') if p.strip()]
+    # Filter out paragraphs that look like thinking/analysis
+    thinking_markers = [
+        r'^(okay|let me|i need|first|now|the user|the speaker|looking at)',
+        r'^(here we|we need|we can|we should|let\'s|i\'ll|i will)',
+        r'^(the transcript|the raw|the original|the input)',
+        r'^[\[\(]',  # Starts with bracket (often meta)
+        r'^\d+\.\s',  # Numbered list item (often analysis steps)
+    ]
+    content_paragraphs = []
+    for p in paragraphs:
+        if not any(re.match(m, p, re.IGNORECASE) for m in thinking_markers):
+            content_paragraphs.append(p)
+
+    if content_paragraphs:
+        # Take the last one that's long enough
+        for p in reversed(content_paragraphs):
+            if len(p) > 10:
+                logger.info(
+                    "Extracted answer from reasoning_content (last content paragraph)"
+                )
+                return p
+
+    return None
 
 
 class LMStudioEngine(CorrectionEngine):
@@ -95,6 +173,7 @@ class LMStudioEngine(CorrectionEngine):
                     base_url=self.base_url,
                     api_key="lm-studio",  # LM Studio doesn't require a real key
                     timeout=self.timeout,
+                    max_retries=0,  # Don't retry on timeout (one long wait is enough)
                 )
                 self._client_initialized = True
                 logger.debug("LM Studio client initialized at %s", self.base_url)
@@ -134,42 +213,90 @@ class LMStudioEngine(CorrectionEngine):
 
         logger.debug("Sending correction request to LM Studio (model=%s)...", self.model)
 
+        # Build request kwargs — try to disable reasoning if the model supports it
+        request_kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": CORRECTION_SYSTEM_PROMPTS[self.style.value]},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+        }
+
+        # Attempt to disable reasoning (LM Studio may or may not honor these)
+        request_kwargs["extra_body"] = {
+            "enable_thinking": False,
+            "reasoning": {"enabled": False},
+        }
+
         try:
-            response = await client.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": CORRECTION_SYSTEM_PROMPTS[self.style.value]},
-                    {"role": "user", "content": prompt},
-                ],
-                temperature=self.temperature,
-                max_tokens=self.max_tokens,
-            )
+            response = await client.chat.completions.create(**request_kwargs)
         except Exception as exc:
-            logger.error("LM Studio correction request failed: %s", exc)
-            raise
+            # Retry without extra_body if it caused an error
+            if "extra_body" in str(exc).lower() or "enable_thinking" in str(exc).lower():
+                logger.debug("extra_body rejected, retrying without reasoning-disable params")
+                request_kwargs.pop("extra_body", None)
+                try:
+                    response = await client.chat.completions.create(**request_kwargs)
+                except Exception as exc2:
+                    logger.error("LM Studio correction request failed: %s", exc2)
+                    raise
+            else:
+                logger.error("LM Studio correction request failed: %s", exc)
+                raise
 
         choice = response.choices[0]
         corrected_text = choice.message.content or ""
         corrected_text = corrected_text.strip()
 
-        # Detect reasoning models that consumed all tokens on thinking
+        # Detect reasoning models
         reasoning_content = getattr(choice.message, "reasoning_content", None)
         finish_reason = choice.finish_reason
         usage = getattr(response, "usage", None)
 
-        if not corrected_text and reasoning_content and finish_reason == "length":
-            logger.error(
-                "Correction returned EMPTY content because the reasoning model "
-                "consumed all %d tokens on internal thinking (%d reasoning tokens). "
-                "Increase max_tokens in your config (e.g. 2048 or 4096) to give "
-                "the model room for both reasoning and output.",
-                self.max_tokens,
-                getattr(usage, "completion_tokens", 0) if usage else 0,
+        # --- Handle empty content from reasoning models ---
+        if not corrected_text and reasoning_content:
+            logger.warning(
+                "Content is empty but reasoning_content present (%d chars). "
+                "Trying to extract answer from reasoning output...",
+                len(reasoning_content),
             )
-            raise RuntimeError(
-                f"Reasoning model exhausted max_tokens ({self.max_tokens}) on "
-                f"thinking. Increase correction.max_tokens to at least 2048."
-            )
+
+            extracted = _extract_from_reasoning(reasoning_content)
+            if extracted:
+                logger.info(
+                    "Successfully extracted answer from reasoning_content (%d chars).",
+                    len(extracted),
+                )
+                corrected_text = extracted
+            elif finish_reason == "length":
+                reasoning_tokens = (
+                    getattr(usage, "completion_tokens", 0) if usage else 0
+                )
+                logger.error(
+                    "Correction returned EMPTY content — reasoning model consumed "
+                    "all %d tokens on internal thinking (%d reasoning tokens). "
+                    "Could not extract answer from reasoning output.",
+                    self.max_tokens,
+                    reasoning_tokens,
+                )
+                raise RuntimeError(
+                    f"Reasoning model '{self.model}' used all {self.max_tokens} "
+                    f"tokens for thinking and produced no output.\n\n"
+                    f"To fix this:\n"
+                    f"  1. In LM Studio, load a non-reasoning model like "
+                    f"'Qwen2.5-7B-Instruct' or 'Llama 3.2-3B-Instruct'\n"
+                    f"  2. OR disable reasoning in LM Studio's model settings (right sidebar)\n"
+                    f"  3. OR increase max_tokens to 8192 in "
+                    f"~/.config/voxzilla/config.yaml"
+                )
+            else:
+                logger.warning(
+                    "Could not extract answer from reasoning_content, "
+                    "but finish_reason=%s — using raw transcript as fallback.",
+                    finish_reason,
+                )
 
         # Sometimes the model wraps in quotes — strip them
         if corrected_text.startswith('"') and corrected_text.endswith('"'):

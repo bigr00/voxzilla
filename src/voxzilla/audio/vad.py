@@ -62,7 +62,8 @@ class VoiceActivityDetector:
     """
 
     # Silero VAD model parameters
-    FRAME_SIZE_MS = 30  # Silero uses 30ms frames for 16kHz
+    FRAME_SIZE_MS = 32  # Silero uses 32ms frames (512 samples at 16kHz)
+    MIN_SAMPLES = 512   # Minimum samples Silero requires per inference call
 
     def __init__(
         self,
@@ -219,8 +220,10 @@ class VoiceActivityDetector:
             frame = audio_chunk[offset : offset + self._frame_size_samples]
             offset += self._frame_size_samples
 
-            # Silero expects shape (1, samples)
-            prob = self._model(frame.reshape(1, -1), self.sample_rate)
+            # Silero expects a torch Tensor of shape (1, samples)
+            import torch
+            tensor_frame = torch.from_numpy(frame).reshape(1, -1)
+            prob = self._model(tensor_frame, self.sample_rate)
             prob = float(prob.item())
 
             chunk_probs.append(prob)

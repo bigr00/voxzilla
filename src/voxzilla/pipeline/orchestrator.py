@@ -284,6 +284,9 @@ class PipelineOrchestrator:
                 total_latency_ms=(time.perf_counter() - t_start) * 1000,
             )
 
+        # Strip known Whisper hallucinations before correction
+        raw_text = self._strip_hallucinations(raw_text)
+
         # --- Stage 2: Correction ---
         final_text = raw_text
         correction_result: CorrectionResult | None = None
@@ -348,6 +351,146 @@ class PipelineOrchestrator:
             final_text=final_text,
             state=PipelineState.IDLE,
             asr_result=asr_result,
+            correction_result=correction_result,
+            injection_result=injection_result,
+            total_latency_ms=total_ms,
+        )
+
+    # ------------------------------------------------------------------
+    # Pre-assembled text pipeline (streaming path)
+    # ------------------------------------------------------------------
+
+    # Common Whisper hallucination phrases to strip before correction
+    WHISPER_HALLUCINATIONS: list[str] = [
+        "Thank you for watching.",
+        "Thanks for watching.",
+        "Thank you for watching!",
+        "Thanks for watching!",
+        "Thank you for listening.",
+        "Thanks for listening.",
+        "Please subscribe.",
+        "Subscribe to my channel.",
+        "Like and subscribe.",
+        "Don't forget to subscribe.",
+        "Thanks for coming.",
+        "Thank you for having me.",
+        "Thank you very much for watching.",
+        "Thanks very much for watching.",
+        "Thank you so much for watching.",
+        "I hope you enjoyed this video.",
+        "See you next time.",
+        "See you in the next video.",
+    ]
+
+    @staticmethod
+    def _strip_hallucinations(text: str) -> str:
+        """Remove known Whisper hallucination phrases from transcript text.
+
+        Whisper sometimes fabricates YouTube-style sign-off phrases,
+        especially on trailing silence or short audio segments.
+        These are not real speech and should be removed.
+        """
+        result = text
+        for phrase in PipelineOrchestrator.WHISPER_HALLUCINATIONS:
+            # Case-insensitive removal at end of text (where they typically appear)
+            if result.lower().endswith(phrase.lower()):
+                result = result[: -len(phrase)].strip()
+            # Also check beginning (less common but possible on very short audio)
+            if result.lower().startswith(phrase.lower()):
+                result = result[len(phrase):].strip()
+        return result
+
+    async def run_dictation_from_text(
+        self,
+        raw_text: str,
+        context: str | None = None,
+    ) -> PipelineResult:
+        """Run correction + injection on pre-transcribed text.
+
+        Used by the streaming daemon path where ASR has already been
+        performed per-segment during recording. Skips re-transcription.
+
+        Args:
+            raw_text: Assembled raw transcript from streaming segments.
+            context: Optional context for correction.
+
+        Returns:
+            PipelineResult with final text and metadata.
+        """
+        t_start = time.perf_counter()
+
+        if not raw_text.strip():
+            return PipelineResult(
+                success=True,
+                raw_transcript="",
+                final_text="",
+                state=PipelineState.IDLE,
+                total_latency_ms=(time.perf_counter() - t_start) * 1000,
+            )
+
+        # Strip known Whisper hallucinations before correction
+        raw_text = self._strip_hallucinations(raw_text)
+
+        # --- Correction ---
+        final_text = raw_text
+        correction_result: CorrectionResult | None = None
+
+        if self.correction is not None:
+            self._state = PipelineState.CORRECTING
+            logger.info("Correcting transcript (%d chars)...", len(raw_text))
+
+            try:
+                correction_result = await self.correction.correct(raw_text, context=context)
+                final_text = correction_result.corrected_text.strip()
+                logger.info(
+                    "Correction complete (%d chars, %.0fms)",
+                    len(final_text),
+                    correction_result.latency_ms,
+                )
+            except Exception as exc:
+                logger.warning("Correction failed, using raw transcript: %s", exc)
+                final_text = raw_text
+
+        if not final_text:
+            logger.warning(
+                "Correction returned empty text — falling back to raw transcript."
+            )
+            final_text = raw_text
+
+        # --- Injection ---
+        self._state = PipelineState.INJECTING
+        logger.info("Injecting text (%d chars)...", len(final_text))
+
+        try:
+            injection_result = self.injector.inject(final_text)
+        except Exception as exc:
+            logger.exception("Injection failed")
+            return PipelineResult(
+                success=False,
+                raw_transcript=raw_text,
+                final_text=final_text,
+                state=PipelineState.CANCELLED,
+                correction_result=correction_result,
+                error=f"Injection failed: {exc}",
+                total_latency_ms=(time.perf_counter() - t_start) * 1000,
+            )
+
+        total_ms = (time.perf_counter() - t_start) * 1000
+        self._state = PipelineState.IDLE
+
+        logger.info(
+            "Pipeline complete in %.0fms: '%s...' → '%s...' → %s",
+            total_ms,
+            raw_text[:50],
+            final_text[:50],
+            "injected" if injection_result.success else "failed",
+        )
+
+        return PipelineResult(
+            success=injection_result.success,
+            raw_transcript=raw_text,
+            final_text=final_text,
+            state=PipelineState.IDLE,
             correction_result=correction_result,
             injection_result=injection_result,
             total_latency_ms=total_ms,

@@ -163,11 +163,20 @@ def start(ctx: click.Context, no_correction: bool = False, verbose: bool = False
         result = data.get("result")
 
         if state == "recording":
-            console.print("\n[bold red]🎤 Recording...[/] speak now!")
+            console.print("\n[bold red]🎤 Recording...[/] speak now!\n")
+
+        elif state == "partial":
+            text = data.get("text", "")
+            if text:
+                # Live streaming preview — dim italic to distinguish from final
+                console.print(f"  [dim italic]{text}[/]")
 
         elif state == "complete" and result:
             transcript_path = data.get("transcript_path", "unknown")
             clipboard_ok = data.get("clipboard", False)
+
+            # Separator to distinguish streaming preview from final result
+            console.print("\n[dim]───[/]\n")
 
             # Build a rich panel with the final text
             panel = Panel(
